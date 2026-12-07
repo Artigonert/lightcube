@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Cube et sphère</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; background:#000; overflow:hidden;
+    -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent; }
+  canvas { position:fixed; left:0; top:0; width:100%; height:100%; display:block; background:#000; touch-action:none; }
+  #bar { position:fixed; left:0; right:0; bottom:0; z-index:2; box-sizing:border-box; display:flex; flex-direction:column; gap:10px;
+    padding:10px 18px calc(16px + env(safe-area-inset-bottom, 0px)); color:#9ab; font:13px system-ui, sans-serif; }
+  .row { display:flex; align-items:center; gap:10px; }
+  .row input[type=range] { flex:1; margin:0; accent-color:#3da0ff; min-width:0; }
+  .row label { white-space:nowrap; }
+  #hint { color:#e9b44c; text-align:center; min-height:16px; }
+  .btn { flex:none; width:32px; height:32px; padding:0; cursor:pointer; border:2px solid #fff; background:#000; }
+  #man { width:18px; height:18px; margin:0 0 0 4px; accent-color:#3da0ff; }
+  #menu { position:fixed; inset:0; z-index:5; background:rgba(0,0,0,.82); touch-action:none; }
+  #menu[hidden] { display:none; }
+  .it { position:absolute; left:50%; top:50%; width:84px; height:84px; margin:-42px 0 0 -42px;
+    border:4px solid #fff; box-sizing:border-box; transition:transform .25s, opacity .25s; }
+  #cname { position:absolute; left:0; right:0; top:calc(50% + 70px); text-align:center; color:#fff; font:16px system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="bar">
+  <div id="hint"></div>
+  <div class="row">
+    <label for="trail">Sillage : <span id="tv"></span></label>
+    <input id="trail" type="range" min="0" max="10000" step="100" value="600">
+    <button id="shapeBtn" class="btn" aria-label="Forme"></button>
+    <button id="swatch" class="btn" aria-label="Couleur" style="border-radius:50%"></button>
+  </div>
+  <div class="row">
+    <span>P=25</span>
+    <input id="pp" type="range" min="25" max="75" step="1" value="50" aria-label="P">
+    <span>P=75</span>
+    <label for="man">Manuel</label><input id="man" type="checkbox">
+  </div>
+</div>
+<div id="menu" hidden><div id="cname"></div></div>
+<script>
+(function () {
+  var RATIO = 0.46;   // taille de l'ouverture du fond / ouverture avant (perspective frontale)
+  var P = 12;         // pas du quadrillage : case de 9 px + separation de 3 px
+  var COLORS = [
+    { n: 'Jaune',   core: [255, 250, 200], glow: [255, 200, 0] },
+    { n: 'Bleu',    core: [200, 240, 255], glow: [0, 120, 255] },
+    { n: 'Rouge',   core: [255, 215, 210], glow: [255, 30, 30] },
+    { n: 'Vert',    core: [210, 255, 220], glow: [0, 255, 80] },
+    { n: 'Magenta', core: [255, 215, 250], glow: [255, 0, 200] },
+    { n: 'Cyan',    core: [210, 255, 255], glow: [0, 230, 255] }
+  ];
+  var SHAPES = ['Carrés', 'Rond'];
+  var NX = [0, 1, 0, -1], NY = [-1, 0, 1, 0];   // normales sortantes : haut, droite, bas, gauche
+
+  var cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  var S, vw, vh, K = -1, W, W2, L, h, f, cx, cy;
+  var curC = 1, curS = 0, shape = 0, CORE = COLORS[1].core, GLOW = COLORS[1].glow, trailMs = 600, Pf = 0.5;
+  var Dn = null;                                  // deplacement (vers l'exterieur) aux noeuds de chaque paroi
+  var nv = 0, bx, by, vsc, ni0, w0, fa0, fb0, ni1, w1, fa1, fb1, vx, vy;
+  var segA, segB, sliceStart;
+  var spx = 0, spy = 0;                           // position de la sphere (unites du cube, centre = 0)
+
+  // ---------- construction de la geometrie (statique) ----------
+  function build() {
+    var X = [], Y = [], SC = [], N0 = [], W0 = [], FA0 = [], FB0 = [], N1 = [], W1 = [], FA1 = [], FB1 = [];
+    var SA = [], SB = [], starts = [];
+    function ringPos(wall, sin) {
+      if (wall === 0) return [-h + sin, -h];
+      if (wall === 1) return [h, -h + sin];
+      if (wall === 2) return [h - sin, h];
+      return [-h, h - sin];
+    }
+    function node(wall, sin, z) {
+      var a = sin / P, b = z / P;
+      var a0 = Math.min(Math.floor(a + 1e-9), K - 1), b0 = Math.min(Math.floor(b + 1e-9), K - 1);
+      return [wall * W2 + b0 * W + a0, wall, a - a0, b - b0];
+    }
+    function vertex(sU, z) {
+      var P4 = 4 * L, s = ((sU % P4) + P4) % P4, q = s / L, rq = Math.round(q), n0, n1 = null, pos;
+      if (Math.abs(q - rq) * L < 1e-6) {          // sur une arete : les deux parois s'appliquent
+        var c = rq % 4;
+        n0 = node((c + 3) % 4, L, z); n1 = node(c, 0, z); pos = ringPos(c, 0);
+      } else {
+        var wall = Math.floor(q);
+        n0 = node(wall, s - wall * L, z); pos = ringPos(wall, s - wall * L);
+      }
+      X.push(pos[0]); Y.push(pos[1]); SC.push(f / (f + L - z));
+      N0.push(n0[0]); W0.push(n0[1]); FA0.push(n0[2]); FB0.push(n0[3]);
+      if (n1) { N1.push(n1[0]); W1.push(n1[1]); FA1.push(n1[2]); FB1.push(n1[3]); }
+      else { N1.push(-1); W1.push(0); FA1.push(0); FB1.push(0); }
+      return X.length - 1;
+    }
+    for (var m = 0; m <= K; m++) {
+      starts.push(SA.length);
+      var zc = m * P;
+      for (var q = 0; q < 4 * K; q++) {
+        var sc0 = q * P, corner = (q % K === 0), poly = [], i;
+        if (shape === 1) {
+          for (i = 0; i < 12; i++) {
+            var an = i * Math.PI / 6, u = 4.5 * Math.cos(an);
+            if (Math.abs(u) < 1e-9) u = 0;
+            poly.push([u, 4.5 * Math.sin(an)]);
+          }
+        } else {
+          poly = corner ? [[-4.5, -4.5], [0, -4.5], [4.5, -4.5], [4.5, 4.5], [0, 4.5], [-4.5, 4.5]]
+                        : [[-4.5, -4.5], [4.5, -4.5], [4.5, 4.5], [-4.5, 4.5]];
+        }
+        var map = {};
+        var vid = function (u, z) {
+          var key = Math.round(u * 1000) + '|' + Math.round(z * 1000);
+          if (map[key] === undefined) map[key] = vertex(sc0 + u, z);
+          return map[key];
+        };
+        for (i = 0; i < poly.length; i++) {
+          var p1 = poly[i], p2 = poly[(i + 1) % poly.length];
+          var z1 = zc + p1[1], z2 = zc + p2[1], dz = z2 - z1, t0 = 0, t1 = 1;
+          if (dz === 0) { if (z1 < 0 || z1 > L) continue; }
+          else {
+            var ta = (0 - z1) / dz, tb = (L - z1) / dz;
+            t0 = Math.max(0, Math.min(ta, tb)); t1 = Math.min(1, Math.max(ta, tb));
+            if (t0 >= t1) continue;
+          }
+          var ua = p1[0] + (p2[0] - p1[0]) * t0, ub = p1[0] + (p2[0] - p1[0]) * t1;
+          SA.push(vid(ua, z1 + dz * t0)); SB.push(vid(ub, z1 + dz * t1));
+        }
+      }
+    }
+    starts.push(SA.length);
+    nv = X.length;
+    bx = new Float32Array(X); by = new Float32Array(Y); vsc = new Float32Array(SC);
+    ni0 = new Int32Array(N0); w0 = new Uint8Array(W0); fa0 = new Float32Array(FA0); fb0 = new Float32Array(FB0);
+    ni1 = new Int32Array(N1); w1 = new Uint8Array(W1); fa1 = new Float32Array(FA1); fb1 = new Float32Array(FB1);
+    vx = new Float32Array(nv); vy = new Float32Array(nv);
+    segA = new Int32Array(SA); segB = new Int32Array(SB); sliceStart = new Int32Array(starts);
+  }
+
+  function setup() {
+    vw = window.innerWidth; vh = window.innerHeight;
+    S = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.round(vw * S); cv.height = Math.round(vh * S);
+    var kk = Math.max(4, Math.min(39, Math.floor((Math.min(vw, vh) - 3) / P)));
+    K = kk; W = K + 1; W2 = W * W;
+    L = P * K; h = L / 2; f = RATIO * L / (1 - RATIO);
+    cx = vw / 2; cy = vh / 2;
+    Dn = new Float32Array(4 * W2);
+    build();
+  }
+
+  // ---------- deplacement des cases : distance constante a la sphere ----------
+  function updateField(dt) {
+    var T = trailMs / 1000, rate = T < 0.001 ? 1e9 : (0.5 * h) / T;
+    var sn, w, a, b, tr, dz, inner, D, idx, cur;
+    var hh = h * h;
+    for (w = 0; w < 4; w++) {
+      sn = w === 0 ? -spy : (w === 1 ? spx : (w === 2 ? spy : -spx));
+      for (b = 0; b < W; b++) {
+        dz = b * P - h;
+        for (a = 0; a < W; a++) {
+          if (w === 0) tr = (-h + a * P) - spx;
+          else if (w === 1) tr = (-h + a * P) - spy;
+          else if (w === 2) tr = (h - a * P) - spx;
+          else tr = (h - a * P) - spy;
+          inner = hh - tr * tr - dz * dz;
+          D = inner > 0 ? sn + Math.sqrt(inner) - h : 0;
+          if (D < 0) D = 0;
+          idx = w * W2 + b * W + a;
+          cur = Dn[idx];
+          if (D >= cur) cur = D; else { cur -= rate * dt; if (cur < D) cur = D; }
+          Dn[idx] = cur;
+        }
+      }
+    }
+  }
+
+  function bil(i, fa, fb) {
+    return Dn[i] * (1 - fa) * (1 - fb) + Dn[i + 1] * fa * (1 - fb) + Dn[i + W] * (1 - fa) * fb + Dn[i + W + 1] * fa * fb;
+  }
+
+  // ---------- dessin ----------
+  function rgba(c, a) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')'; }
+
+  function draw() {
+    ctx.setTransform(S, 0, 0, S, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, vw, vh);
+
+    for (var v = 0; v < nv; v++) {
+      var dx = 0, dy = 0, D = bil(ni0[v], fa0[v], fb0[v]);
+      dx += NX[w0[v]] * D; dy += NY[w0[v]] * D;
+      if (ni1[v] >= 0) { D = bil(ni1[v], fa1[v], fb1[v]); dx += NX[w1[v]] * D; dy += NY[w1[v]] * D; }
+      vx[v] = cx + (bx[v] + dx) * vsc[v];
+      vy[v] = cy + (by[v] + dy) * vsc[v];
+    }
+
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    var g1 = rgba(GLOW, 0.10), g2 = rgba(GLOW, 0.30), cc = rgba(CORE, 1);
+    for (var m = 0; m <= K; m++) {
+      var s = f / (f + L - m * P);
+      ctx.beginPath();
+      for (var k = sliceStart[m]; k < sliceStart[m + 1]; k++) {
+        ctx.moveTo(vx[segA[k]], vy[segA[k]]); ctx.lineTo(vx[segB[k]], vy[segB[k]]);
+      }
+      ctx.strokeStyle = g1; ctx.lineWidth = 4.2 * s; ctx.stroke();
+      ctx.strokeStyle = g2; ctx.lineWidth = 2.2 * s; ctx.stroke();
+      ctx.strokeStyle = cc; ctx.lineWidth = Math.max(0.9, 1.1 * s); ctx.stroke();
+    }
+
+    // sphere : bille lumineuse blanche
+    ctx.globalCompositeOperation = 'source-over';
+    var ss = f / (f + L - h);                         // echelle a la profondeur de la sphere
+    var r = (Pf * L) / 6, R = r * ss;
+    var px = cx + spx * ss, py = cy + spy * ss;
+    ctx.shadowColor = 'rgba(255,255,255,0.95)'; ctx.shadowBlur = R * 0.9;
+    var gr = ctx.createRadialGradient(px - R * 0.35, py - R * 0.35, R * 0.08, px, py, R);
+    gr.addColorStop(0, 'rgba(255,255,255,1)');
+    gr.addColorStop(0.55, 'rgba(244,248,255,1)');
+    gr.addColorStop(0.88, 'rgba(200,222,255,0.97)');
+    gr.addColorStop(1, 'rgba(160,195,255,0.92)');
+    ctx.fillStyle = gr;
+    ctx.beginPath(); ctx.arc(px, py, R, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0; ctx.shadowColor = 'transparent';
+    // equateur et meridien en perspective (la boule se lit comme une sphere)
+    var dist = f + h;
+    var eq = 0.08 + Math.abs(spy) / dist * ss * 1.2, me = 0.08 + Math.abs(spx) / dist * ss * 1.2;
+    ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(120,160,230,0.55)';
+    ctx.beginPath(); ctx.ellipse(px, py, R * 0.98, R * Math.min(eq, 0.5), 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.ellipse(px, py, R * Math.min(me, 0.5), R * 0.98, 0, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // ---------- pilotage de la sphere : gyroscope ou joystick tactile ----------
+  var tiltX = 0, tiltY = 0, haveSensor = false;     // en degres, dans le repere de l'appareil
+  var manual = false, joy = { id: null, ox: 0, oy: 0, fx: 0, fy: 0 };
+  var hint = document.getElementById('hint');
+
+  window.addEventListener('deviceorientation', function (e) {
+    if (e.gamma === null && e.beta === null) return;
+    haveSensor = true; hint.textContent = '';
+    tiltX = e.gamma || 0; tiltY = e.beta || 0;
+  });
+  function reqPerm() {
+    if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      DeviceOrientationEvent.requestPermission().catch(function () {});
+    }
+  }
+  document.addEventListener('click', reqPerm, { once: true });
+  setTimeout(function () {
+    if (!haveSensor && !manual) hint.textContent = 'Gyroscope non détecté : cochez « Manuel »';
+  }, 2500);
+
+  function tilt01(v) {                               // zone morte 2 deg, saturation 25 deg
+    var a = Math.abs(v), t = Math.max(0, Math.min(1, (a - 2) / 23));
+    return v < 0 ? -t : t;
+  }
+  function targetFrac() {
+    if (manual) return [joy.fx, joy.fy];
+    var ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+    ang = ((ang % 360) + 360) % 360;
+    var gx = tiltX, gy = tiltY, dx, dy;
+    if (ang === 90) { dx = gy; dy = -gx; }
+    else if (ang === 180) { dx = -gx; dy = -gy; }
+    else if (ang === 270) { dx = -gy; dy = gx; }
+    else { dx = gx; dy = gy; }
+    return [tilt01(dx), tilt01(dy)];
+  }
+
+  cv.addEventListener('pointerdown', function (e) {
+    if (manual && joy.id === null) { joy.id = e.pointerId; joy.ox = e.clientX; joy.oy = e.clientY; joy.fx = 0; joy.fy = 0; }
+    e.preventDefault();
+  });
+  cv.addEventListener('pointermove', function (e) {
+    if (joy.id === e.pointerId) {
+      joy.fx = Math.max(-1, Math.min(1, (e.clientX - joy.ox) / 100));
+      joy.fy = Math.max(-1, Math.min(1, (e.clientY - joy.oy) / 100));
+    }
+    e.preventDefault();
+  });
+  function release(e) { if (joy.id === e.pointerId) { joy.id = null; joy.fx = 0; joy.fy = 0; } }
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+
+  document.getElementById('man').addEventListener('change', function (e) {
+    manual = e.target.checked; joy.id = null; joy.fx = 0; joy.fy = 0;
+    if (manual) hint.textContent = '';
+  });
+
+  // ---------- boucle ----------
+  var last = 0;
+  function tick(now) {
+    var dt = Math.min((now - last) / 1000, 0.1); last = now;
+    var tf = targetFrac();
+    var Rm = (2 / 3) * Pf * h;                       // butee : la sphere reste dans le petit cube
+    var k = 1 - Math.exp(-dt * 9);
+    spx += (tf[0] * Rm - spx) * k; spy += (tf[1] * Rm - spy) * k;
+    spx = Math.max(-Rm, Math.min(Rm, spx)); spy = Math.max(-Rm, Math.min(Rm, spy));
+    updateField(dt);
+    draw();
+    requestAnimationFrame(tick);
+  }
+
+  // ---------- reglages ----------
+  var trail = document.getElementById('trail'), tv = document.getElementById('tv'), pp = document.getElementById('pp');
+  function showTrail() { tv.textContent = trailMs === 0 ? '0 s' : (trailMs / 1000).toFixed(2).replace('.', ',').replace(/,?0+$/, '') + ' s'; }
+  trail.addEventListener('input', function () { trailMs = +trail.value; showTrail(); });
+  pp.addEventListener('input', function () { Pf = +pp.value / 100; });
+  showTrail();
+
+  // ---------- menus couleur / forme ----------
+  var swatch = document.getElementById('swatch'), shapeBtn = document.getElementById('shapeBtn');
+  var menu = document.getElementById('menu'), cname = document.getElementById('cname');
+  var colorItems = [], shapeItems = [], menuKind = 'c', shapeDirty = false;
+  function rgb(a) { return 'rgb(' + a.join(',') + ')'; }
+  function mkItem(list) {
+    var d = document.createElement('div'); d.className = 'it';
+    menu.insertBefore(d, cname); list.push(d); return d;
+  }
+  COLORS.forEach(function () { mkItem(colorItems); });
+  SHAPES.forEach(function () { mkItem(shapeItems); });
+
+  function styleShapes() {
+    var glow = '0 0 10px ' + rgb(GLOW);
+    function st(el, round) {
+      el.style.borderColor = rgb(CORE); el.style.boxShadow = glow + ', inset ' + glow;
+      el.style.background = '#000'; el.style.borderRadius = round ? '50%' : '6px';
+    }
+    st(shapeBtn, shape === 1);
+    shapeItems.forEach(function (el, i) { st(el, i === 1); });
+  }
+  function applyColor() {
+    CORE = COLORS[curC].core; GLOW = COLORS[curC].glow;
+    swatch.style.background = rgb(GLOW); swatch.style.borderColor = rgb(CORE); swatch.style.boxShadow = '0 0 10px ' + rgb(GLOW);
+    colorItems.forEach(function (d, i) {
+      var c = COLORS[i]; d.style.background = rgb(c.glow); d.style.borderColor = rgb(c.core);
+      d.style.boxShadow = '0 0 18px ' + rgb(c.glow); d.style.borderRadius = '50%';
+    });
+    styleShapes();
+  }
+  var SPEC = [[0, 1, 1], [110, 0.62, 0.85], [175, 0.4, 0.5], [215, 0.3, 0]];
+  function renderMenu() {
+    var isC = menuKind === 'c', list = isC ? colorItems : shapeItems, N = list.length, c = isC ? curC : curS;
+    colorItems.forEach(function (d) { d.style.display = isC ? '' : 'none'; });
+    shapeItems.forEach(function (d) { d.style.display = isC ? 'none' : ''; });
+    list.forEach(function (d, i) {
+      var off = ((i - c) % N + N) % N;
+      if (off > N / 2) off -= N;
+      var s = SPEC[Math.abs(off)];
+      d.style.transform = 'translateX(' + (off < 0 ? -s[0] : s[0]) + 'px) scale(' + s[1] + ')';
+      d.style.opacity = s[2];
+    });
+    cname.textContent = isC ? COLORS[curC].n : SHAPES[curS];
+  }
+  function openMenu(kind) { menuKind = kind; menu.hidden = false; renderMenu(); }
+  function closeMenu() {
+    menu.hidden = true;
+    if (shapeDirty) { shapeDirty = false; build(); }
+  }
+  swatch.addEventListener('click', function () { openMenu('c'); });
+  shapeBtn.addEventListener('click', function () { openMenu('s'); });
+
+  var sx0 = 0, c0 = 0, tapOK = false, swiping = false, sdx = 0;
+  menu.addEventListener('pointerdown', function (e) {
+    var list = menuKind === 'c' ? colorItems : shapeItems;
+    swiping = true; sx0 = e.clientX; c0 = menuKind === 'c' ? curC : curS; sdx = 0;
+    tapOK = (e.target === list[c0]);
+    e.preventDefault();
+  });
+  menu.addEventListener('pointermove', function (e) {
+    if (!swiping) return;
+    sdx = e.clientX - sx0;
+    var N = menuKind === 'c' ? COLORS.length : SHAPES.length;
+    var nc = ((c0 + Math.trunc(-sdx / 50)) % N + N) % N;
+    if (menuKind === 'c') { if (nc !== curC) { curC = nc; renderMenu(); applyColor(); } }
+    else if (nc !== curS) { curS = nc; shape = nc; shapeDirty = true; renderMenu(); styleShapes(); }
+  });
+  menu.addEventListener('pointerup', function () {
+    if (!swiping) return;
+    swiping = false;
+    if (tapOK && Math.abs(sdx) < 10) closeMenu();
+  });
+  menu.addEventListener('pointercancel', function () { swiping = false; });
+
+  applyColor(); renderMenu();
+  setup();
+  var timer;
+  window.addEventListener('resize', function () { clearTimeout(timer); timer = setTimeout(setup, 150); });
+  last = performance.now();
+  requestAnimationFrame(tick);
+  // __DBG__
+})();
+</script>
+</body>
+</html>

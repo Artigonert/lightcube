@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grille trackpad</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #pad {
+    aspect-ratio: 16 / 10;
+    width: min(92vw, 92vh * 1.6);
+    image-rendering: pixelated;
+    border: 2px solid #444;
+    border-radius: 12px;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="pad"></canvas>
+
+<script>
+  const COLS = 48;
+  const ROWS = 30;
+
+  // Rayon (en fraction de la diagonale) au-delà duquel un pixel est noir
+  const RADIUS = 0.3;
+  // Exposant de la courbe : plus il est grand, plus le contraste est fort
+  const GAMMA = 3;
+  // Durée de la trainée (ms)
+  const TRAIL_MS = 1000;
+
+  const canvas = document.getElementById('pad');
+  canvas.width = COLS;
+  canvas.height = ROWS;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(COLS, ROWS);
+
+  const MAX_DIST = Math.hypot(COLS - 1, ROWS - 1);
+  const R = MAX_DIST * RADIUS;
+
+  // Luminosité temporaire (trainée) de chaque pixel (0 à 1)
+  const buf = new Float32Array(COLS * ROWS);
+  // Luminosité conservée (left shift enfoncé)
+  const keep = new Float32Array(COLS * ROWS);
+
+  let pos = null;
+  let last = null;
+  let shiftDown = false;
+
+  function stamp(fx, fy) {
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const d = Math.hypot(x - fx, y - fy);
+        const t = Math.min(d / R, 1);
+        const v = Math.pow(1 - t, GAMMA);
+        const i = y * COLS + x;
+        if (v > buf[i]) buf[i] = v;
+        if (shiftDown && v > keep[i]) keep[i] = v;
+      }
+    }
+  }
+
+  function onMove(e) {
+    const r = canvas.getBoundingClientRect();
+    const nx = Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1);
+    const ny = Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1);
+    const p = { x: nx * (COLS - 1), y: ny * (ROWS - 1) };
+
+    if (last) {
+      const dist = Math.hypot(p.x - last.x, p.y - last.y);
+      const steps = Math.max(1, Math.ceil(dist));
+      for (let s = 1; s <= steps; s++) {
+        const k = s / steps;
+        stamp(last.x + (p.x - last.x) * k, last.y + (p.y - last.y) * k);
+      }
+    } else {
+      stamp(p.x, p.y);
+    }
+    last = p;
+    pos = p;
+  }
+
+  function clearGrid() {
+    buf.fill(0);
+    keep.fill(0);
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'ShiftLeft') shiftDown = true;
+    if (e.code === 'AltLeft') {
+      e.preventDefault();
+      clearGrid();
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'ShiftLeft') shiftDown = false;
+  });
+  window.addEventListener('blur', () => { shiftDown = false; });
+
+  let prevTime = performance.now();
+  function frame(now) {
+    const dt = now - prevTime;
+    prevTime = now;
+
+    const decay = dt / TRAIL_MS;
+    for (let i = 0; i < buf.length; i++) {
+      buf[i] = Math.max(0, buf[i] - decay);
+    }
+
+    if (pos) stamp(pos.x, pos.y);
+
+    for (let i = 0; i < buf.length; i++) {
+      const v = Math.round(255 * Math.max(buf[i], keep[i]));
+      const j = i * 4;
+      img.data[j] = v;
+      img.data[j + 1] = v;
+      img.data[j + 2] = v;
+      img.data[j + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('pointermove', onMove);
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grille lumière — empreinte sans trace</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #pad { aspect-ratio: 16 / 10; width: min(100vw, 100vh * 1.6); display: block; }
+  #status { position: fixed; left: 0; right: 0; bottom: 16px; text-align: center; color: #555;
+    font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; pointer-events: none; }
+  video { display: none; }
+</style>
+</head>
+<body>
+<canvas id="pad"></canvas>
+<div id="status"></div>
+<video id="video" playsinline muted></video>
+
+<script type="module">
+// ===================== Réglages fixes =====================
+const COLS = 120, ROWS = 75;   // résolution 120 × 75
+const RADIUS = 0.1;            // rayon de la trace
+const GAMMA = 8;               // contraste
+const MARGIN = 0.08;           // pour atteindre les bords sans sortir du champ caméra
+const HAND_POINTS = [...Array(21).keys()];   // main entière : empreinte
+
+// ===================== Grille =====================
+const buf = new Float32Array(COLS * ROWS);
+const R = Math.hypot(COLS - 1, ROWS - 1) * RADIUS;
+
+function stamp(fx, fy) {
+  const x0 = Math.max(0, Math.floor(fx - R)), x1 = Math.min(COLS - 1, Math.ceil(fx + R));
+  const y0 = Math.max(0, Math.floor(fy - R)), y1 = Math.min(ROWS - 1, Math.ceil(fy + R));
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const t = Math.hypot(x - fx, y - fy) / R;
+      if (t >= 1) continue;
+      const v = Math.pow(1 - t, GAMMA);
+      const i = y * COLS + x;
+      if (v > buf[i]) buf[i] = v;
+    }
+  }
+}
+
+// ===================== Points de la main =====================
+// Position actuelle de chaque point de la main : rien n'est gardé d'une image à l'autre
+const cursors = new Map();
+function moveCursor(id, nx, ny) {
+  cursors.set(id, { nx: Math.min(Math.max(nx, 0), 1), ny: Math.min(Math.max(ny, 0), 1) });
+}
+
+// ===================== Webcam + suivi de la main (MediaPipe) =====================
+const video = document.getElementById('video');
+const statusEl = document.getElementById('status');
+const status = (t) => { statusEl.textContent = t; };
+let landmarker = null, lastVideoTime = -1, ready = false;
+
+async function start() {
+  try {
+    status('Chargement…');
+    const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3');
+    const files = await vision.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm');
+    const opts = (delegate) => ({
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        delegate,
+      },
+      runningMode: 'VIDEO', numHands: 2,
+    });
+    try { landmarker = await vision.HandLandmarker.createFromOptions(files, opts('GPU')); }
+    catch { landmarker = await vision.HandLandmarker.createFromOptions(files, opts('CPU')); }
+    status('Autorisez la caméra');
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    ready = true;
+    status('');
+  } catch (err) {
+    console.error(err);
+    status('Caméra indisponible — ouvrez ce fichier dans Chrome, avec Internet, et autorisez la caméra.');
+  }
+}
+
+function trackHands(now) {
+  if (!ready || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  const seen = new Set();
+  (res.landmarks || []).forEach((lm, h) => {
+    for (const p of HAND_POINTS) {
+      const id = `h${h}-${p}`;
+      seen.add(id);
+      const nx = ((1 - lm[p].x) - MARGIN) / (1 - 2 * MARGIN);   // miroir
+      const ny = (lm[p].y - MARGIN) / (1 - 2 * MARGIN);
+      moveCursor(id, nx, ny);
+    }
+  });
+  for (const id of [...cursors.keys()]) if (!seen.has(id)) cursors.delete(id);
+}
+
+// ===================== Rendu : points LED =====================
+const pad = document.getElementById('pad');
+const pctx = pad.getContext('2d');
+function resizePad() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(pad.clientWidth * dpr), h = Math.round(pad.clientHeight * dpr);
+  if (pad.width !== w || pad.height !== h) { pad.width = w; pad.height = h; }
+}
+
+function frame(now) {
+  trackHands(now);
+
+  // aucune trace : la lumière n'existe que là où se trouve la main, à cet instant
+  buf.fill(0);
+  for (const c of cursors.values()) stamp(c.nx * (COLS - 1), c.ny * (ROWS - 1));
+
+  resizePad();
+  const W = pad.width, H = pad.height, cw = W / COLS, ch = H / ROWS, r = Math.min(cw, ch) * 0.38;
+  pctx.fillStyle = '#000';
+  pctx.fillRect(0, 0, W, H);
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const g = Math.round(255 * buf[y * COLS + x]);
+    pctx.fillStyle = `rgb(${g},${g},${g})`;
+    pctx.beginPath(); pctx.arc((x + 0.5) * cw, (y + 0.5) * ch, r, 0, 6.2832); pctx.fill();
+  }
+  requestAnimationFrame(frame);
+}
+
+// plein écran : touche F ou clic
+function toggleFullscreen() {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
+  else document.exitFullscreen?.();
+}
+window.addEventListener('keydown', (e) => { if (e.code === 'KeyF') toggleFullscreen(); });
+document.addEventListener('click', toggleFullscreen);
+
+start();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
